@@ -46,6 +46,7 @@ PROGRAM do_projwfc
   REAL (DP) :: Emin, Emax, DeltaE, degauss1, ef_0
   INTEGER :: nks2, ngauss1, ios
   LOGICAL :: lwrite_overlaps, lbinary_data, needwf = .TRUE.
+  LOGICAL :: lwrite_ao_matrices
   LOGICAL :: lsym, kresolveddos, tdosinboxes, plotboxes, pawproj, diag_basis
   INTEGER, PARAMETER :: N_MAX_BOXES = 999
   INTEGER :: n_proj_boxes, irmin(3,N_MAX_BOXES), irmax(3,N_MAX_BOXES)
@@ -54,7 +55,8 @@ PROGRAM do_projwfc
   NAMELIST / projwfc / outdir, prefix, ngauss, degauss, lsym, &
              Emin, Emax, DeltaE, filpdos, filproj, filowdin, lgww, &
              kresolveddos, tdosinboxes, n_proj_boxes, irmin, irmax, plotboxes, &
-             lwrite_overlaps, lbinary_data, pawproj, lforcet, ef_0, diag_basis
+             lwrite_overlaps, lbinary_data, pawproj, lforcet, ef_0, diag_basis, &
+             lwrite_ao_matrices
   !
   ! initialise environment
   !
@@ -80,6 +82,7 @@ PROGRAM do_projwfc
   lgww   = .false.
   pawproj= .false.
   lwrite_overlaps   = .false.
+  lwrite_ao_matrices = .false.
   lbinary_data = .false.
   kresolveddos = .false.
   tdosinboxes = .false.
@@ -122,6 +125,7 @@ PROGRAM do_projwfc
   CALL mp_bcast( Emin,      ionode_id, intra_image_comm )
   CALL mp_bcast( Emax,      ionode_id, intra_image_comm )
   CALL mp_bcast( lwrite_overlaps, ionode_id, intra_image_comm )
+  CALL mp_bcast( lwrite_ao_matrices, ionode_id, intra_image_comm )
   CALL mp_bcast( lbinary_data,    ionode_id, intra_image_comm )
   CALL mp_bcast( lgww,      ionode_id, intra_image_comm )
   CALL mp_bcast( pawproj,   ionode_id, intra_image_comm )
@@ -219,7 +223,8 @@ PROGRAM do_projwfc
   ELSE IF ( pawproj ) THEN
      CALL projwave_paw ( )
   ELSE
-     CALL projwave(filproj, filowdin, lsym, diag_basis, lwrite_overlaps)
+     CALL projwave(filproj, filowdin, lsym, diag_basis, lwrite_overlaps, &
+                   lwrite_ao_matrices)
      IF ( lforcet ) CALL force_theorem ( ef_0, filproj )
   ENDIF
   !
@@ -754,7 +759,7 @@ END SUBROUTINE projwave_paw
 !  projwave with distributed matrixes
 !
 !-----------------------------------------------------------------------
-SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
+SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp, lwrite_ao )
   !-----------------------------------------------------------------------
   !
   USE kinds,     ONLY : DP
@@ -782,6 +787,12 @@ SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
   USE mp_pools,  ONLY: me_pool, root_pool, intra_pool_comm
   USE uspp_init,            ONLY : init_us_2
   USE buffers,   ONLY : open_buffer, save_buffer, get_buffer, close_buffer
+  USE scf,       ONLY : vrs, vltot, v, kedtau
+  USE fft_base,  ONLY : dfftp
+  USE gvecs,     ONLY : doublegrid
+  USE ldaU,      ONLY : lda_plus_u
+  USE mp,        ONLY : mp_max
+  USE mp_pools,  ONLY : inter_pool_comm
   !
   IMPLICIT NONE
   !
@@ -791,6 +802,11 @@ SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
   LOGICAL, INTENT(IN)    :: lsym
   LOGICAL, INTENT(IN)    :: diag_basis
   LOGICAL, INTENT(INOUT) :: lwrite_ovp
+  LOGICAL, INTENT(IN)    :: lwrite_ao
+  ! atomic-orbital matrices <phi|S|phi>, <phi|H|phi> for all k, and the self-check
+  COMPLEX(DP), ALLOCATABLE :: aos(:,:,:), aoh(:,:,:)
+  REAL(DP) :: errmax
+  INTEGER :: iun
   !
   LOGICAL :: ionode_pool
   INTEGER :: npw, npw_, ik, ibnd, i, j, k, na, nb, nt, isym, n,  m, l, nwfc,&
@@ -887,6 +903,16 @@ SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
      WRITE( stdout, * )
   ENDIF
   !
+  IF ( lwrite_ao ) THEN
+     IF ( noncolin .OR. lda_plus_u ) CALL errore( 'projwave', &
+          'lwrite_ao_matrices not implemented for noncolinear or DFT+U', 1 )
+     ! (exact exchange is never applied here: projwfc.x does not start EXX)
+     ! h_psi needs the total local potential, which read_file_new does not set
+     CALL set_vrs( vrs, vltot, v%of_r, kedtau, v%kin_r, dfftp%nnr, nspin, doublegrid )
+     ALLOCATE( aos(natomwfc, natomwfc, nkstot), aoh(natomwfc, natomwfc, nkstot) )
+     errmax = 0.0_dp
+  END IF
+  !
   !    loop on k points
   !
   DO ik = 1, nks
@@ -911,6 +937,9 @@ SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
      CALL s_psi (npwx, npw, natomwfc, wfcatom, swfcatom)
      !
      CALL deallocate_bec_type (becp)
+     !
+     IF ( lwrite_ao ) CALL ao_matrices( ik, npw, wfcatom, swfcatom, &
+                                        aos(:,:,ik), aoh(:,:,ik), errmax )
      !
      ! wfcatom = |phi_i> , swfcatom = \hat S |phi_i>
      ! calculate overlap matrix O_ij = <phi_i|\hat S|\phi_j>
@@ -1099,6 +1128,31 @@ SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
   CALL poolrecover (et,       nbnd, nkstot, nks)
   CALL poolrecover (proj,     nbnd * natomwfc, nkstot, nks)
   !
+  ! write the atomic-orbital matrices in the format of JDFTx's aoOverlap and
+  ! aoHamiltonian dumps: complex(8), natomwfc x natomwfc column-major per state,
+  ! states (k, and spin up then down) and orbitals in the order of atomic_proj.xml,
+  ! Hamiltonian in Hartree
+  !
+  IF ( lwrite_ao ) THEN
+     CALL poolrecover (aos, 2 * natomwfc * natomwfc, nkstot, nks)
+     CALL poolrecover (aoh, 2 * natomwfc * natomwfc, nkstot, nks)
+     CALL mp_max( errmax, inter_pool_comm )
+     IF ( ionode ) THEN
+        WRITE( stdout, '(/5x,"Writing aoOverlap and aoHamiltonian to ",a, &
+             &/5x,"(self-check: max |<psi_b|H|psi_b> - e_b| = ",es9.2," Ry)")' ) &
+             TRIM(restart_dir()), errmax
+        OPEN( NEWUNIT=iun, FILE=TRIM(restart_dir())//'aoOverlap', FORM='unformatted', &
+              ACCESS='stream', STATUS='replace' )
+        WRITE( iun ) aos
+        CLOSE( iun )
+        OPEN( NEWUNIT=iun, FILE=TRIM(restart_dir())//'aoHamiltonian', FORM='unformatted', &
+              ACCESS='stream', STATUS='replace' )
+        WRITE( iun ) 0.5_dp * aoh
+        CLOSE( iun )
+     END IF
+     DEALLOCATE( aos, aoh )
+  END IF
+  !
   ! write to standard output and to file filproj (if required)
   !
   IF (ionode) THEN
@@ -1173,6 +1227,74 @@ SUBROUTINE projwave( filproj, filowdin, lsym, diag_basis, lwrite_ovp )
   RETURN
   !
 END SUBROUTINE projwave
+!
+!-----------------------------------------------------------------------
+SUBROUTINE ao_matrices( ik, npw, wfcatom, swfcatom, s, h, errmax )
+  !-----------------------------------------------------------------------
+  !
+  ! Overlap s_ij = <phi_i|S|phi_j> and Kohn-Sham Hamiltonian h_ij = <phi_i|H|phi_j>
+  ! (Ry) of the atomic wavefunctions phi at k-point ik, where H and S are the
+  ! operators of the generalized problem H psi = e S psi solved by pw.x (h_psi:
+  ! kinetic, local potential, nonlocal D_ij with the ultrasoft augmentation and
+  ! PAW one-centre terms; s_psi: 1 + sum |beta> q <beta|), as in JDFTx's
+  ! aoOverlap/aoHamiltonian dumps. Self-check (also as in JDFTx): the same H
+  ! applied to the bands gives back their eigenvalues; errmax is the max error.
+  !
+  USE kinds,         ONLY : DP
+  USE basis,         ONLY : natomwfc
+  USE wvfct,         ONLY : npwx, nbnd, et, current_k
+  USE lsda_mod,      ONLY : current_spin, isk
+  USE uspp,          ONLY : nkb
+  USE becmod,        ONLY : becp, calbec, allocate_bec_type, deallocate_bec_type
+  USE control_flags, ONLY : gamma_only
+  USE wavefunctions, ONLY : evc
+  !
+  IMPLICIT NONE
+  !
+  INTEGER, INTENT(IN) :: ik, npw
+  COMPLEX(DP), INTENT(IN) :: wfcatom(npwx,natomwfc), swfcatom(npwx,natomwfc)
+  COMPLEX(DP), INTENT(OUT) :: s(natomwfc,natomwfc), h(natomwfc,natomwfc)
+  REAL(DP), INTENT(INOUT) :: errmax
+  !
+  COMPLEX(DP), ALLOCATABLE :: hpsi(:,:), hc(:,:)
+  INTEGER :: ibnd
+  !
+  current_k = ik
+  current_spin = isk(ik)
+  CALL g2_kin( ik )
+  CALL allocate_bec_type( nkb, MAX(natomwfc, nbnd), becp )
+  ALLOCATE( hpsi(npwx, MAX(natomwfc, nbnd)), hc(nbnd, nbnd) )
+  !
+  CALL h_psi( npwx, npw, natomwfc, wfcatom, hpsi )
+  CALL braket( wfcatom, swfcatom, natomwfc, s )
+  CALL braket( wfcatom, hpsi, natomwfc, h )
+  !
+  CALL h_psi( npwx, npw, nbnd, evc, hpsi )
+  CALL braket( evc, hpsi, nbnd, hc )
+  DO ibnd = 1, nbnd
+     errmax = MAX( errmax, ABS( DBLE(hc(ibnd,ibnd)) - et(ibnd,ik) ) )
+  END DO
+  !
+  DEALLOCATE( hpsi, hc )
+  CALL deallocate_bec_type( becp )
+  !
+CONTAINS
+  !
+  SUBROUTINE braket( a, b, m, c )
+    ! c_ij = <a_i|b_j>; calbec handles the Gamma-only half sphere of G-vectors
+    COMPLEX(DP), INTENT(IN) :: a(:,:), b(:,:)
+    INTEGER, INTENT(IN) :: m
+    COMPLEX(DP), INTENT(OUT) :: c(m,m)
+    REAL(DP) :: r(m,m)
+    IF ( gamma_only ) THEN
+       CALL calbec( npw, a(:,1:m), b(:,1:m), r )
+       c = CMPLX( r, 0.0_DP, KIND=DP )
+    ELSE
+       CALL calbec( npw, a(:,1:m), b(:,1:m), c )
+    END IF
+  END SUBROUTINE braket
+  !
+END SUBROUTINE ao_matrices
 !
 SUBROUTINE rotate_basis (iuwfc, lrotated)
   !

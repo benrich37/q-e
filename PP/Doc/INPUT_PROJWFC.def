@@ -129,6 +129,19 @@ input_description -distribution {Quantum ESPRESSO} -package PWscf -program projw
             }
         }
 
+        var lwrite_ao_matrices -type LOGICAL {
+            default { .false. }
+            info {
+                if @b .true., the overlap <phi|S|phi> and Kohn-Sham Hamiltonian
+                <phi|H|phi> of the atomic orbitals (before orthogonalization)
+                are written to binary files "aoOverlap" and "aoHamiltonian"
+                in outdir/prefix.save, in the format of JDFTx's dumps of the
+                same name: complex(8), natomwfc x natomwfc column-major per
+                k-point and spin, in the order of "atomic_proj.xml"; H in Hartree.
+                Not for noncolinear or DFT+U runs; no exact exchange.
+            }
+        }
+
         var lbinary_data -type LOGICAL {
             default { .false. }
             info {
