@@ -88,7 +88,9 @@ CONTAINS
   allocate(tab_atwfc(nqx,nwfcm,nsp))
   !$acc enter data create(tab_atwfc)
   !
-  ndm = MAXVAL(msh(1:nsp))
+  ! the whole radial mesh, not msh (r < 10 bohr): the cut dropped up to 14 % of a diffuse orbital's norm
+  ! (pslibrary K 4p); JDFTx's AO dumps, which the crawfish benchmark compares with, use the full mesh
+  ndm = MAXVAL(rgrid(1:nsp)%mesh)
   ALLOCATE( aux(ndm), vchi(ndm) )
   !
   ! chiq = radial fourier transform of atomic orbitals chi
@@ -108,11 +110,11 @@ CONTAINS
            !
            DO iq = startq, lastq
               q = dq * (iq - 1)
-              CALL sph_bes( msh(nt), rgrid(nt)%r, q, l, aux )
-              DO ir = 1, msh(nt)
+              CALL sph_bes( rgrid(nt)%mesh, rgrid(nt)%r, q, l, aux )
+              DO ir = 1, rgrid(nt)%mesh
                  vchi(ir) = upf(nt)%chi(ir,nb) * aux(ir) * rgrid(nt)%r(ir)
               ENDDO
-              CALL simpson( msh(nt), vchi, rgrid(nt)%rab, vqint )
+              CALL simpson( rgrid(nt)%mesh, vchi, rgrid(nt)%rab, vqint )
               tab_atwfc( iq, nb, nt ) = vqint * pref
            ENDDO
            !
